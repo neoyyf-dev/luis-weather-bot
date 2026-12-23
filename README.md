@@ -1,6 +1,6 @@
 # Luis · Weather paper trading
 
-The active strategy studies daily highs on five Kalshi markets. There is **no live order submission**. New accounts start paused. BTC scans, jobs and manual trades are disabled. The legacy BTC endpoints return HTTP 410. Old mixed-unit rows are preserved separately and never counted in weather results.
+The default noon strategy studies daily highs on five Kalshi markets. The optional [intraday experiment](docs/intraday-plan.md) covers Denver and Miami. There is **no live order submission**. New accounts start paused. BTC scans, jobs and manual trades are disabled. The legacy BTC endpoints return HTTP 410. Old mixed-unit rows are preserved separately and never counted in weather results.
 
 ## Local setup
 
@@ -15,9 +15,23 @@ python -m venv .venv
 
 In a second terminal run `cd frontend`, `npm ci` and `npm run dev`. Open the local Vite URL. The dashboard uses `http://localhost:8000` by default. Set `VITE_API_URL` for another backend and `FRONTEND_URL` for a non-local frontend origin. The controls are meant for local use. Protect them before exposing the service publicly.
 
-No keys are needed. Use the defaults or copy `.env.example` to `.env`. Simulation cannot be turned into live trading by changing a flag. The scan button refreshes data. Entries require an active simulation and the first five minutes after **local noon** at the station. A paused account still reconciles open paper positions. Missing or unsupported data yields no position.
+No keys are needed. Use the defaults or copy `.env.example` to `.env`. Simulation cannot be turned into live trading by changing a flag. The scan button refreshes data. Entries require an active simulation and the first five minutes of an eligible local hour. A paused account still reconciles open paper positions. Missing or unsupported data yields no position.
 
-## Weather and trading rules
+## Denver and Miami intraday study
+
+From the code directory in the separate intraday evidence bundle, run this offline after installing the Python requirements.
+
+```powershell
+python -m scripts.intraday_replay --data ../data --out ../rerun
+```
+
+The bundle contains `focus/`, `controls/` and `snapshots/` under `data/`. Check `sources.json` for input SHA-256 hashes and `fit.csv` for UTC training cutoffs. Each cohort has a primary trade ledger, scenario ledgers, forecasts, candidate probabilities and seven-day blocks. Compare alternatives separately. Price history is an hourly proxy for hypothetical fills.
+
+**Stability check failed.** The Oct 20–Dec 22, 2026 rolling study earned $17.81 on 16 trades after fees and 1¢ slippage, with $16.14 earned on the first two days. Over Oct 22–Dec 22 the two selected cities earned $1.67 versus $39.33 with the prior noon rule. The separate geographic holdout lost $24.13. In an additional diagnostic after inspecting the primary results, freezing all parameters on Oct 20 lost $17.32 in the two focus cities over the full period. City selection used past results. No untouched forward results are available.
+
+For an opt-in **paper** trial only, set `WEATHER_STRATEGY=intraday` before starting the API. Use the example settings with no explicit database URL, price, edge or interval overrides. Older environment values take precedence. Defaults use a separate paused `intraday.db` and a 60-second scan interval. The frozen profile in `backend/data/intraday_profile.json` is checked against a pinned digest. It stays fixed from Dec 24, 2026 through Feb 21, 2027. This differs from daily refitting in the historical study. There is no automatic start. The scanner uses a fixed weather snapshot per window and rechecks current quotes and displayed size for five minutes from 12, 14, 15 and 16 local time. The replay uses a single hourly close. Both limit entries to one per city and target date.
+
+## Default noon weather and trading rules
 
 | Market | Station | Time zone |
 |---|---|---|
@@ -33,7 +47,7 @@ No keys are needed. Use the defaults or copy `.env.example` to `.env`. Simulatio
 * Buy at the selected side’s ask plus slippage. For NO the ask is one dollar less the YES bid. A ten-contract marketable order pays [Kalshi’s quadratic fee](https://kalshi.com/docs/kalshi-fee-schedule.pdf) at multiplier 1, rounded up to a full cent under the conservative [non-direct account convention](https://docs.kalshi.com/getting_started/fee_rounding). No rebates. Require net edge ≥8¢ and fill ≤70¢. Only the best qualifying side and bucket can open per city and day. No Kelly sizing.
 * The ledger reserves cost and fee before new fills. Risk limits include outstanding reservations, the UTC daily realized loss limit, position count, and available cash. Reconcile by platform and exact market identifier on a confirmed binary payout. Ambiguous outcomes remain pending.
 
-## Reproduce the historical study
+## Reproduce the original noon study
 
 The separate local evidence bundle includes `archive/` and `fresh/`. Raw archives are excluded from this Git branch. The input paths below assume both directories are next to the code directory.
 

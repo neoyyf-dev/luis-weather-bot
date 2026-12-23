@@ -1,7 +1,7 @@
 import type { WeatherForecast } from '../types'
 
 export function WeatherPanel({ forecasts }: { forecasts: WeatherForecast[] }) {
-  if (!forecasts.length) return <p className="empty">Station forecasts update at local noon once observations are available.</p>
+  if (!forecasts.length) return <p className="empty">Station forecasts update at the scheduled local hours once observations are available.</p>
   return (
     <div className="max-h-80 overflow-auto">
       <table className="ledger" aria-label="Daily high forecasts in Fahrenheit">

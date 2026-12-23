@@ -1,5 +1,7 @@
 """Paper trading settings. No live order submission is supported."""
 
+from typing import Literal
+
 from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
@@ -14,6 +16,7 @@ class Settings(BaseSettings):
     KALSHI_PRIVATE_KEY_PATH: str | None = None
     KALSHI_ENABLED: bool = True
     WEATHER_ENABLED: bool = True
+    WEATHER_STRATEGY: Literal["noon", "intraday"] = "noon"
     WEATHER_SCAN_INTERVAL_SECONDS: int = Field(300, ge=30, le=300)
     WEATHER_SETTLEMENT_INTERVAL_SECONDS: int = Field(1800, ge=30)
     SETTLEMENT_INTERVAL_SECONDS: int = Field(120, ge=30)
@@ -31,6 +34,16 @@ class Settings(BaseSettings):
     def weather_only(self):
         if self.BTC_ENABLED or not self.SIMULATION_MODE:
             raise ValueError("Only simulated weather trades are supported")
+        if self.WEATHER_STRATEGY == "intraday":
+            # Respect explicit limits. A new trial gets its own paused paper account.
+            if "DATABASE_URL" not in self.model_fields_set:
+                self.DATABASE_URL = "sqlite:///./intraday.db"
+            if "WEATHER_MIN_EDGE_THRESHOLD" not in self.model_fields_set:
+                self.WEATHER_MIN_EDGE_THRESHOLD = 0.03
+            if "WEATHER_MAX_ENTRY_PRICE" not in self.model_fields_set:
+                self.WEATHER_MAX_ENTRY_PRICE = 0.80
+            if "WEATHER_SCAN_INTERVAL_SECONDS" not in self.model_fields_set:
+                self.WEATHER_SCAN_INTERVAL_SECONDS = 60
         return self
 
 

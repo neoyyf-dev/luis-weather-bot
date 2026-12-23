@@ -7,7 +7,7 @@ from math import isfinite
 
 from backend.config import settings
 from backend.data import weather
-from backend.data.kalshi_markets import fetch_kalshi_weather_markets
+from backend.data.kalshi_markets import CITY_SERIES, fetch_kalshi_weather_markets
 from backend.data.weather_markets import WeatherMarket
 
 
@@ -113,18 +113,23 @@ def candidates(markets, forecast, slip, config=settings):
 
 
 def cities():
+    allowed = CITY_SERIES
+    if settings.WEATHER_STRATEGY == "intraday":
+        from backend.core.intraday_paper import FOCUS
+
+        allowed = FOCUS
     return list(
-        dict.fromkeys(
-            c.strip()
-            for c in settings.WEATHER_CITIES.split(",")
-            if c.strip() in weather.CITY_CONFIG
-        )
+        dict.fromkeys(c.strip() for c in settings.WEATHER_CITIES.split(",") if c.strip() in allowed)
     )
 
 
 async def scan_for_weather_signals():
     if not settings.WEATHER_ENABLED or not settings.KALSHI_ENABLED:
         return []
+    if settings.WEATHER_STRATEGY == "intraday":
+        from backend.core.intraday_paper import scan_intraday
+
+        return await scan_intraday(cities())
     now = datetime.now(timezone.utc)
     await weather.refresh(cities(), now)
     forecasts = {

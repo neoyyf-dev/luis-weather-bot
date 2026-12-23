@@ -9,7 +9,7 @@ export function SignalsTable({ signals }: { signals: WeatherSignal[] }) {
   const [sortBy, setSortBy] = useState<Order>('edge')
   const [expanded, setExpanded] = useState<string | null>(null)
   const [onlyEligible, setOnlyEligible] = useState(false)
-  if (!signals.length) return <p className="empty">No current signal. Kalshi entries are evaluated from 12:00 to 12:05 local time at each station.</p>
+  if (!signals.length) return <p className="empty">No current signal. Local entry windows last five minutes. Noon runs at 12:00. The Denver and Miami intraday trial also checks 14:00, 15:00 and 16:00.</p>
   const rows = signals.filter(s => !onlyEligible || s.actionable)
     .sort((a, b) => Number(b.actionable) - Number(a.actionable) || b[sortBy] - a[sortBy])
   return <>

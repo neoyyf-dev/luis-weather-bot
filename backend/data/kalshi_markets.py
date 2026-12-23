@@ -101,11 +101,17 @@ def _quotes(m: dict) -> tuple[float, float, float, float]:
         return missing
 
 
-def parse_kalshi_market(m: dict, city_key: str) -> WeatherMarket | None:
+def parse_kalshi_market(m: dict, city_key: str, *, research=False) -> WeatherMarket | None:
     """Parse a single live or archived contract, independently of its execution time."""
     try:
         event = m["event_ticker"]
-        series = CITY_SERIES[city_key]
+        if research and city_key in ("las_vegas", "new_orleans"):
+            series, name, station = {
+                "las_vegas": ("KXHIGHTLV", "Las Vegas", "KLAS"),
+                "new_orleans": ("KXHIGHTNOLA", "New Orleans", "KMSY"),
+            }[city_key]
+        else:
+            series, name, station = CITY_SERIES[city_key], CITIES[city_key][0], STATIONS[city_key]
         stamp = re.fullmatch(series + r"-(\d\d)([A-Z]{3})(\d\d)", event)
         if not stamp:
             return None
@@ -120,8 +126,6 @@ def parse_kalshi_market(m: dict, city_key: str) -> WeatherMarket | None:
             or hashlib.sha256(secondary).hexdigest() != TWC_SECONDARY_SHA256
         ):
             return None
-        name = CITIES[city_key][0]
-        station = STATIONS[city_key]
         lo, hi = _payoff(m, event, f"{name} (CLI{station[1:]})", day)
         direction, threshold = bounds_label(lo, hi)
         yes, no, yes_size, no_size = _quotes(m)
@@ -151,13 +155,15 @@ def parse_kalshi_market(m: dict, city_key: str) -> WeatherMarket | None:
         return None
 
 
-def parse_kalshi_event(markets: list[dict], city_key: str) -> list[WeatherMarket]:
+def parse_kalshi_event(
+    markets: list[dict], city_key: str, *, research=False
+) -> list[WeatherMarket]:
     """Only accept a complete, non-overlapping six-contract Fahrenheit ladder."""
     if len(markets) != 6:
         return []
     ladder = []
     for m in markets:
-        item = parse_kalshi_market(m, city_key)
+        item = parse_kalshi_market(m, city_key, research=research)
         if not item or (ladder and item.slug != ladder[0].slug):
             return []
         ladder.append(item)

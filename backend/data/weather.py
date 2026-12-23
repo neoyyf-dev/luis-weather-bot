@@ -21,6 +21,13 @@ MODELS = ("ecmwf_ifs025", "gfs_seamless", "icon_global")
 FORECAST = "https://previous-runs-api.open-meteo.com/v1/forecast"
 OBS = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
 CITY_CONFIG = {
+    # Geographic transfer checks only. Not part of the trading universe.
+    "las_vegas": dict(
+        name="Las Vegas", station="KLAS", lat=36.072, lon=-115.163, timezone="America/Los_Angeles"
+    ),
+    "new_orleans": dict(
+        name="New Orleans", station="KMSY", lat=29.998, lon=-90.278, timezone="America/Chicago"
+    ),
     "nyc": dict(
         name="New York City", station="KNYC", lat=40.779, lon=-73.9692, timezone="America/New_York"
     ),
@@ -196,8 +203,21 @@ def parameters():
 _last = {}
 
 
+def publish_forecast(fc):
+    _last[fc.city_key] = fc
+
+
 def latest_forecasts():
-    return list(_last.values())
+    from backend.config import settings
+
+    if settings.WEATHER_STRATEGY == "noon":
+        return list(_last.values())
+    now = datetime.now(UTC)
+    return [
+        fc
+        for fc in _last.copy().values()
+        if fc.target_date == now.astimezone(ZoneInfo(CITY_CONFIG[fc.city_key]["timezone"])).date()
+    ]
 
 
 async def refresh(cities, now):
@@ -234,7 +254,7 @@ async def refresh(cities, now):
                         city, day, parse_grid(city, res.json()), readings, row["bias"], row["sigma"]
                     )
                     if fc:
-                        _last[city] = fc
+                        publish_forecast(fc)
                     else:
                         logging.warning("Incomplete or stale weather at %s", city)
                 except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
