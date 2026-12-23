@@ -9,7 +9,6 @@ export default {
       colors: {
         'profit': '#10b981',
         'loss': '#ef4444',
-        'neutral': '#6b7280',
       }
     },
   },

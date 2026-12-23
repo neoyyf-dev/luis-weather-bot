@@ -1,255 +1,243 @@
-"""Weather data fetcher using Open-Meteo Ensemble API and NWS observations."""
-import httpx
+"""Station-specific daily highs, using the same inputs in paper and replay."""
+
+import asyncio
+import csv
+import io
+import json
 import logging
-from dataclasses import dataclass, field
-from datetime import datetime, date, timedelta
-from typing import Dict, List, Optional
-import statistics
-import time
+import math
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import date, datetime, time, timedelta, timezone
+from functools import lru_cache
+from pathlib import Path
+from statistics import NormalDist, mean
+from zoneinfo import ZoneInfo
 
-logger = logging.getLogger("trading_bot")
+import httpx
 
-# City configurations with lat/lon and NWS station identifiers
-CITY_CONFIG: Dict[str, dict] = {
-    "nyc": {
-        "name": "New York City",
-        "lat": 40.7128,
-        "lon": -74.0060,
-        "nws_station": "KNYC",
-        "nws_office": "OKX",
-        "nws_gridpoint": "OKX/33,37",
-    },
-    "chicago": {
-        "name": "Chicago",
-        "lat": 41.8781,
-        "lon": -87.6298,
-        "nws_station": "KORD",
-        "nws_office": "LOT",
-        "nws_gridpoint": "LOT/75,72",
-    },
-    "miami": {
-        "name": "Miami",
-        "lat": 25.7617,
-        "lon": -80.1918,
-        "nws_station": "KMIA",
-        "nws_office": "MFL",
-        "nws_gridpoint": "MFL/75,53",
-    },
-    "los_angeles": {
-        "name": "Los Angeles",
-        "lat": 34.0522,
-        "lon": -118.2437,
-        "nws_station": "KLAX",
-        "nws_office": "LOX",
-        "nws_gridpoint": "LOX/154,44",
-    },
-    "denver": {
-        "name": "Denver",
-        "lat": 39.7392,
-        "lon": -104.9903,
-        "nws_station": "KDEN",
-        "nws_office": "BOU",
-        "nws_gridpoint": "BOU/62,60",
-    },
+UTC = timezone.utc
+MODELS = ("ecmwf_ifs025", "gfs_seamless", "icon_global")
+FORECAST = "https://previous-runs-api.open-meteo.com/v1/forecast"
+OBS = "https://mesonet.agron.iastate.edu/cgi-bin/request/asos.py"
+CITY_CONFIG = {
+    "nyc": dict(
+        name="New York City", station="KNYC", lat=40.779, lon=-73.9692, timezone="America/New_York"
+    ),
+    "chicago": dict(
+        name="Chicago", station="KMDW", lat=41.7868, lon=-87.7522, timezone="America/Chicago"
+    ),
+    "miami": dict(
+        name="Miami", station="KMIA", lat=25.7959, lon=-80.2870, timezone="America/New_York"
+    ),
+    "los_angeles": dict(
+        name="Los Angeles",
+        station="KLAX",
+        lat=33.9416,
+        lon=-118.4085,
+        timezone="America/Los_Angeles",
+    ),
+    "denver": dict(
+        name="Denver", station="KDEN", lat=39.8466, lon=-104.6562, timezone="America/Denver"
+    ),
 }
 
 
-@dataclass
-class EnsembleForecast:
-    """Ensemble weather forecast with per-member data."""
+def noon(city, day):
+    return datetime.combine(day, time(12), ZoneInfo(CITY_CONFIG[city]["timezone"])).astimezone(UTC)
+
+
+def climate_start(city, day):
+    """US local standard time, including during daylight saving."""
+    local = datetime.combine(day, time(), ZoneInfo(CITY_CONFIG[city]["timezone"]))
+    return local.astimezone(UTC) + local.dst()
+
+
+def forecast_params(city, start, end):
+    site = CITY_CONFIG[city]
+    return dict(
+        latitude=site["lat"],
+        longitude=site["lon"],
+        start_date=start.isoformat(),
+        end_date=end.isoformat(),
+        hourly="temperature_2m_previous_day1",
+        models=",".join(MODELS),
+        timezone="GMT",
+        temperature_unit="fahrenheit",
+    )
+
+
+def obs_params(city, start, end):
+    return dict(
+        station=CITY_CONFIG[city]["station"][1:],
+        data="tmpc",
+        year1=start.year,
+        month1=start.month,
+        day1=start.day,
+        year2=end.year,
+        month2=end.month,
+        day2=end.day,
+        tz="Etc/UTC",
+        format="onlycomma",
+        latlon="no",
+        elev="no",
+        missing="M",
+        trace="T",
+        direct="no",
+        report_type=[3, 4],
+    )
+
+
+def parse_grid(city, raw):
+    site = CITY_CONFIG[city]
+    if (
+        raw["utc_offset_seconds"] != 0
+        or abs(raw["latitude"] - site["lat"]) > 0.25
+        or abs(raw["longitude"] - site["lon"]) > 0.25
+    ):
+        raise ValueError("Wrong station grid or time zone")
+    fields = ["temperature_2m_previous_day1_" + m for m in MODELS]
+    if any(raw["hourly_units"][k] != "°F" for k in fields):
+        raise ValueError("Expected Fahrenheit")
+    grid = {}
+    h = raw["hourly"]
+    for i, stamp in enumerate(h["time"]):
+        t = datetime.fromisoformat(stamp).replace(tzinfo=UTC)
+        if t in grid:
+            raise ValueError("Duplicate model time")
+        vals = [h[k][i] for k in fields]
+        if all(x is not None and -150 <= x <= 180 for x in vals):
+            grid[t] = mean(vals)
+    return grid
+
+
+def observations(text):
+    result = defaultdict(dict)
+    for row in csv.DictReader(io.StringIO(text.lstrip("\ufeff"))):
+        if row["tmpc"] in ("", "M"):
+            continue
+        t = datetime.fromisoformat(row["valid"]).replace(tzinfo=UTC)
+        v = float(row["tmpc"]) * 1.8 + 32
+        site = result["K" + row["station"]]
+        if not -150 <= v <= 180 or site.setdefault(t, v) != v:
+            raise ValueError("Invalid/conflicting station observation")
+    return {station: sorted(values.items()) for station, values in result.items()}
+
+
+@dataclass(frozen=True)
+class Forecast:
     city_key: str
-    city_name: str
     target_date: date
-    member_highs: List[float]  # Daily max temps (F) per ensemble member
-    member_lows: List[float]   # Daily min temps (F) per ensemble member
-    mean_high: float = 0.0
-    std_high: float = 0.0
-    mean_low: float = 0.0
-    std_low: float = 0.0
-    num_members: int = 0
-    fetched_at: datetime = field(default_factory=datetime.utcnow)
+    station: str
+    raw: float
+    adjusted: float
+    observed_high: float
+    observed_at: datetime
+    mean_high: float
+    std_high: float
 
-    def __post_init__(self):
-        if self.member_highs:
-            self.mean_high = statistics.mean(self.member_highs)
-            self.std_high = statistics.stdev(self.member_highs) if len(self.member_highs) > 1 else 0.0
-            self.num_members = len(self.member_highs)
-        if self.member_lows:
-            self.mean_low = statistics.mean(self.member_lows)
-            self.std_low = statistics.stdev(self.member_lows) if len(self.member_lows) > 1 else 0.0
-
-    def probability_high_above(self, threshold_f: float) -> float:
-        """Fraction of ensemble members with daily high above threshold."""
-        if not self.member_highs:
-            return 0.5
-        count = sum(1 for h in self.member_highs if h > threshold_f)
-        return count / len(self.member_highs)
-
-    def probability_high_below(self, threshold_f: float) -> float:
-        """Fraction of ensemble members with daily high below threshold."""
-        return 1.0 - self.probability_high_above(threshold_f)
-
-    def probability_low_above(self, threshold_f: float) -> float:
-        """Fraction of ensemble members with daily low above threshold."""
-        if not self.member_lows:
-            return 0.5
-        count = sum(1 for l in self.member_lows if l > threshold_f)
-        return count / len(self.member_lows)
-
-    def probability_low_below(self, threshold_f: float) -> float:
-        """Fraction of ensemble members with daily low below threshold."""
-        return 1.0 - self.probability_low_above(threshold_f)
-
-    @property
-    def ensemble_agreement(self) -> float:
-        """How one-sided the ensemble is (0.5 = split, 1.0 = unanimous)."""
-        if not self.member_highs:
-            return 0.5
-        median = statistics.median(self.member_highs)
-        above = sum(1 for h in self.member_highs if h > median)
-        frac = above / len(self.member_highs)
-        return max(frac, 1 - frac)
+    def probability(self, low, high):
+        distribution = NormalDist(self.mean_high, self.std_high)
+        right = 1 if high is None else distribution.cdf(high + 0.5)
+        left = 0 if low is None else distribution.cdf(low - 0.5)
+        return max(0.0, min(1.0, right - left))
 
 
-# Simple cache: (city_key, target_date_str) -> (timestamp, EnsembleForecast)
-_forecast_cache: Dict[str, tuple] = {}
-_CACHE_TTL = 900  # 15 minutes
-
-
-def _celsius_to_fahrenheit(c: float) -> float:
-    return c * 9.0 / 5.0 + 32.0
-
-
-async def fetch_ensemble_forecast(city_key: str, target_date: Optional[date] = None) -> Optional[EnsembleForecast]:
-    """
-    Fetch ensemble forecast from Open-Meteo Ensemble API (free, 31-member GFS).
-    Returns per-member daily max/min temperatures in Fahrenheit.
-    """
-    if city_key not in CITY_CONFIG:
-        logger.warning(f"Unknown city key: {city_key}")
+def predict(city, day, grid, readings, bias=0.0, sigma=3.0):
+    """Last available observation = 11:40 local. No daily actuals enter this step."""
+    start, entry = climate_start(city, day), noon(city, day)
+    hours = [start + timedelta(hours=i) for i in range(24)]
+    # previous_day1 is defined relative to each valid hour. Even the last
+    # forecast must already be available, allowing six hours for publication.
+    if max(hours) - timedelta(hours=18) > entry or any(t not in grid for t in hours):
         return None
-
-    if target_date is None:
-        target_date = date.today()
-
-    cache_key = f"{city_key}_{target_date.isoformat()}"
-    now = time.time()
-    if cache_key in _forecast_cache:
-        cached_time, cached_forecast = _forecast_cache[cache_key]
-        if now - cached_time < _CACHE_TTL:
-            return cached_forecast
-
-    city = CITY_CONFIG[city_key]
-
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            # Open-Meteo Ensemble API — GFS ensemble with 31 members
-            params = {
-                "latitude": city["lat"],
-                "longitude": city["lon"],
-                "daily": "temperature_2m_max,temperature_2m_min",
-                "temperature_unit": "fahrenheit",
-                "start_date": target_date.isoformat(),
-                "end_date": target_date.isoformat(),
-                "models": "gfs_seamless",
-            }
-
-            response = await client.get(
-                "https://ensemble-api.open-meteo.com/v1/ensemble",
-                params=params,
-            )
-            response.raise_for_status()
-            data = response.json()
-
-            daily = data.get("daily", {})
-
-            # Open-Meteo returns each ensemble member as a separate key:
-            #   temperature_2m_max (control), temperature_2m_max_member01, ..., _member30
-            # Collect all member values for highs and lows
-            member_highs = []
-            member_lows = []
-
-            for key, values in daily.items():
-                if not isinstance(values, list) or not values:
-                    continue
-                val = values[0]
-                if val is None:
-                    continue
-                if "temperature_2m_max" in key:
-                    member_highs.append(float(val))
-                elif "temperature_2m_min" in key:
-                    member_lows.append(float(val))
-
-            if not member_highs:
-                logger.warning(f"No ensemble data for {city_key} on {target_date}")
-                return None
-
-            forecast = EnsembleForecast(
-                city_key=city_key,
-                city_name=city["name"],
-                target_date=target_date,
-                member_highs=member_highs,
-                member_lows=member_lows,
-            )
-
-            _forecast_cache[cache_key] = (now, forecast)
-            logger.info(f"Ensemble forecast for {city['name']} on {target_date}: "
-                        f"High {forecast.mean_high:.1f}F +/- {forecast.std_high:.1f}F "
-                        f"({forecast.num_members} members)")
-
-            return forecast
-
-    except Exception as e:
-        logger.warning(f"Failed to fetch ensemble forecast for {city_key}: {e}")
+    usable = [
+        (t, v)
+        for t, v in readings.get(CITY_CONFIG[city]["station"], [])
+        if start <= t <= entry - timedelta(minutes=20)
+    ]
+    if not usable:
         return None
-
-
-async def fetch_nws_observed_temperature(city_key: str, target_date: Optional[date] = None) -> Optional[Dict[str, float]]:
-    """
-    Fetch observed temperature from NWS API for settlement.
-    Returns dict with 'high' and 'low' in Fahrenheit, or None if not available.
-    """
-    if city_key not in CITY_CONFIG:
+    t, current = max(usable)
+    if entry - t > timedelta(minutes=100):
         return None
+    h = t.replace(minute=0, second=0, microsecond=0)
+    expected = grid[h] + (grid[h + timedelta(hours=1)] - grid[h]) * (t - h).total_seconds() / 3600
+    high = max(v for _, v in usable)
+    remaining = max(grid[x] for x in hours if x > t)
+    adjusted = max(high, remaining + 0.6 * (current - expected))
+    if not (math.isfinite(bias) and math.isfinite(sigma) and sigma >= 1.3):
+        raise ValueError("Invalid station calibration")
+    return Forecast(
+        city,
+        day,
+        CITY_CONFIG[city]["station"],
+        max(grid[x] for x in hours),
+        adjusted,
+        high,
+        t,
+        adjusted + bias,
+        sigma,
+    )
 
-    city = CITY_CONFIG[city_key]
-    if target_date is None:
-        target_date = date.today()
 
-    try:
-        async with httpx.AsyncClient(timeout=15.0) as client:
-            # NWS observations endpoint
-            station = city["nws_station"]
-            url = f"https://api.weather.gov/stations/{station}/observations"
-            headers = {"User-Agent": "(trading-bot, contact@example.com)"}
+@lru_cache(maxsize=1)
+def parameters():
+    profile = json.loads(Path(__file__).with_name("noon_profile.json").read_text(encoding="utf8"))
+    if (
+        profile["start"] != "2026-09-03"
+        or profile["cutoff"] != "2026-10-21T00:00:00+00:00"
+        or profile["terms"] != "c1f11eaf372267f2e69ca8ba131916928052ec5e92138e45c16e197f2d4bb507"
+    ):
+        raise ValueError("Unverified calibration")
+    return profile["stations"]
 
-            # Get observations for the target date
-            start = datetime.combine(target_date, datetime.min.time()).isoformat() + "Z"
-            end = datetime.combine(target_date + timedelta(days=1), datetime.min.time()).isoformat() + "Z"
 
-            response = await client.get(url, params={"start": start, "end": end}, headers=headers)
-            response.raise_for_status()
-            data = response.json()
+_last = {}
 
-            features = data.get("features", [])
-            if not features:
-                return None
 
-            temps = []
-            for obs in features:
-                props = obs.get("properties", {})
-                temp_c = props.get("temperature", {}).get("value")
-                if temp_c is not None:
-                    temps.append(_celsius_to_fahrenheit(temp_c))
+def latest_forecasts():
+    return list(_last.values())
 
-            if not temps:
-                return None
 
-            return {
-                "high": max(temps),
-                "low": min(temps),
-            }
+async def refresh(cities, now):
+    """Batch ASOS by date. IEM rate limits parallel single-station requests."""
+    days = defaultdict(list)
+    for city in cities:
+        day = now.astimezone(ZoneInfo(CITY_CONFIG[city]["timezone"])).date()
+        if city in _last and _last[city].target_date != day:
+            del _last[city]
+        if city not in _last and now >= noon(city, day) and day >= date(2026, 10, 22):
+            days[day].append(city)
+    if not days:
+        return
+    profile = parameters()
+    async with httpx.AsyncClient(timeout=20) as client:
+        for day, missing in days.items():
+            tomorrow = day + timedelta(days=1)
+            params = obs_params(missing[0], day, tomorrow)
+            params["station"] = [CITY_CONFIG[city]["station"][1:] for city in missing]
+            try:
+                response = await client.get(OBS, params=params)
+                response.raise_for_status()
+                readings = observations(response.text)
+            except (httpx.HTTPError, ValueError, KeyError) as exc:
+                logging.warning("No ASOS data: %s", exc)
+                continue
 
-    except Exception as e:
-        logger.warning(f"Failed to fetch NWS observations for {city_key}: {e}")
-        return None
+            async def fetch_city(city):
+                try:
+                    res = await client.get(FORECAST, params=forecast_params(city, day, tomorrow))
+                    res.raise_for_status()
+                    row = profile[CITY_CONFIG[city]["station"]]
+                    fc = predict(
+                        city, day, parse_grid(city, res.json()), readings, row["bias"], row["sigma"]
+                    )
+                    if fc:
+                        _last[city] = fc
+                    else:
+                        logging.warning("Incomplete or stale weather at %s", city)
+                except (httpx.HTTPError, ValueError, KeyError, TypeError, IndexError) as exc:
+                    logging.warning("No forecast for %s: %s", city, exc)
+
+            await asyncio.gather(*(fetch_city(c) for c in missing))

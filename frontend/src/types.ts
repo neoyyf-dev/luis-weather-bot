@@ -1,12 +1,4 @@
-export interface BtcPrice {
-  price: number
-  change_24h: number
-  change_7d: number
-  market_cap: number
-  volume_24h: number
-  last_updated: string
-}
-
+// Retained for the inactive chart component. The weather dashboard never requests this feed.
 export interface Microstructure {
   rsi: number
   momentum_1m: number
@@ -19,47 +11,15 @@ export interface Microstructure {
   source: string
 }
 
-export interface BtcWindow {
-  slug: string
-  market_id: string
-  up_price: number
-  down_price: number
-  window_start: string
-  window_end: string
-  volume: number
-  is_active: boolean
-  is_upcoming: boolean
-  time_until_end: number
-  spread: number
-}
-
-export interface Signal {
-  market_ticker: string
-  market_title: string
-  platform: string
-  direction: string
-  model_probability: number
-  market_probability: number
-  edge: number
-  confidence: number
-  suggested_size: number
-  reasoning: string
-  timestamp: string
-  category: string
-  event_slug?: string
-  btc_price: number
-  btc_change_24h: number
-  window_end?: string
-  actionable: boolean
-}
-
 export interface Trade {
   id: number
   market_ticker: string
   platform: string
   event_slug?: string | null
-  direction: string
+  direction: 'yes' | 'no'
   entry_price: number
+  contracts: number
+  fee: number
   size: number
   timestamp: string
   settled: boolean
@@ -69,9 +29,11 @@ export interface Trade {
 
 export interface BotStats {
   bankroll: number
+  available_cash?: number
   total_trades: number
+  settled_trades: number
   winning_trades: number
-  win_rate: number
+  win_rate: number | null
   total_pnl: number
   is_running: boolean
   last_run: string | null
@@ -95,42 +57,36 @@ export interface CalibrationSummary {
 export interface WeatherForecast {
   city_key: string
   city_name: string
+  station?: string
   target_date: string
   mean_high: number
   std_high: number
-  mean_low: number
-  std_low: number
   num_members: number
-  ensemble_agreement: number
 }
 
 export interface WeatherSignal {
   market_id: string
+  platform: string
   city_key: string
   city_name: string
+  station?: string
   target_date: string
-  threshold_f: number
-  metric: string
-  direction: string
-  model_probability: number
-  market_probability: number
-  edge: number
-  confidence: number
-  suggested_size: number
+  low_f: number | null
+  high_f: number | null
+  direction: 'yes' | 'no'
+  model_probability: number  // Always the probability of YES
+  market_probability: number // Always the YES ask
+  entry_price: number       // Selected side, including slippage
+  contracts: number
+  fee: number
+  edge: number              // Net dollars per contract
+  suggested_size: number    // Total dollars including fee
   reasoning: string
-  ensemble_mean: number
-  ensemble_std: number
-  ensemble_members: number
   actionable: boolean
-  platform?: string
 }
 
 export interface DashboardData {
   stats: BotStats
-  btc_price: BtcPrice | null
-  microstructure: Microstructure | null
-  windows: BtcWindow[]
-  active_signals: Signal[]
   recent_trades: Trade[]
   equity_curve: EquityPoint[]
   calibration: CalibrationSummary | null

@@ -1,7 +1,8 @@
-"""Kalshi API client with RSA-PSS signature authentication."""
+"""Read-only Kalshi access. Only private portfolio reads use credentials."""
+
 import base64
-import hashlib
 import logging
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Optional
@@ -14,7 +15,7 @@ from backend.config import settings
 
 logger = logging.getLogger("trading_bot")
 
-BASE_URL = "https://api.elections.kalshi.com/trade-api/v2"
+BASE_URL = "https://external-api.kalshi.com/trade-api/v2"
 
 
 class KalshiClient:
@@ -51,7 +52,7 @@ class KalshiClient:
             message.encode("utf-8"),
             padding.PSS(
                 mgf=padding.MGF1(hashes.SHA256()),
-                salt_length=padding.PSS.MAX_LENGTH,
+                salt_length=padding.PSS.DIGEST_LENGTH,
             ),
             hashes.SHA256(),
         )
@@ -65,7 +66,7 @@ class KalshiClient:
 
     async def get(self, path: str, params: Optional[Dict[str, Any]] = None) -> dict:
         """
-        Authenticated GET request to Kalshi API.
+        GET request to Kalshi API.
 
         Args:
             path: API path after /trade-api/v2 (e.g., "/markets")
@@ -73,7 +74,7 @@ class KalshiClient:
         """
         full_path = f"/trade-api/v2{path}"
         url = f"{BASE_URL}{path}"
-        headers = self._sign_request("GET", full_path)
+        headers = self._sign_request("GET", full_path) if path == "/portfolio/balance" else {}
 
         async with httpx.AsyncClient(timeout=15.0) as client:
             response = await client.get(url, headers=headers, params=params)
@@ -86,7 +87,15 @@ class KalshiClient:
 
     async def get_market(self, ticker: str) -> dict:
         """Fetch a single market by ticker."""
+        if not re.fullmatch(r"[A-Z0-9.-]+", ticker):
+            raise ValueError("Invalid ticker")
         return await self.get(f"/markets/{ticker}")
+
+    async def get_series(self, ticker: str) -> dict:
+        """Retrieve the current fee type and multiplier for a public series."""
+        if not re.fullmatch(r"[A-Z0-9]+", ticker):
+            raise ValueError("Invalid series")
+        return await self.get(f"/series/{ticker}")
 
     async def get_balance(self) -> dict:
         """Get portfolio balance (useful for auth test)."""

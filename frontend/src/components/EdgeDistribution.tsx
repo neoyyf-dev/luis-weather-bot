@@ -1,98 +1,29 @@
-import { useMemo } from 'react'
-import { BarChart, Bar, XAxis, YAxis, CartesianGrid, Tooltip, ResponsiveContainer, Legend } from 'recharts'
-import type { Signal, WeatherSignal } from '../types'
+import type { WeatherSignal } from '../types'
 
-interface Props {
-  btcSignals: Signal[]
-  weatherSignals: WeatherSignal[]
-}
+const buckets = ['< 0', '0 to < 2', '2 to < 5', '5 to < 10', '10 to < 20', '≥ 20']
 
-const BUCKETS = ['0-2%', '2-5%', '5-10%', '10-20%', '20%+']
-
-function getBucket(edge: number): string {
-  const pct = Math.abs(edge) * 100
-  if (pct < 2) return '0-2%'
-  if (pct < 5) return '2-5%'
-  if (pct < 10) return '5-10%'
-  if (pct < 20) return '10-20%'
-  return '20%+'
-}
-
-const CustomTooltip = ({ active, payload, label }: any) => {
-  if (!active || !payload || !payload.length) return null
-  return (
-    <div className="bg-neutral-900 border border-neutral-800 px-2 py-1.5">
-      <p className="text-[10px] text-neutral-400 mb-1">{label}</p>
-      {payload.map((p: any) => (
-        <p key={p.name} className="text-[10px] tabular-nums" style={{ color: p.color }}>
-          {p.name}: {p.value}
-        </p>
-      ))}
-    </div>
-  )
-}
-
-export function EdgeDistribution({ btcSignals, weatherSignals }: Props) {
-  const data = useMemo(() => {
-    const counts: Record<string, { btc: number; weather: number }> = {}
-    BUCKETS.forEach(b => { counts[b] = { btc: 0, weather: 0 } })
-
-    btcSignals.forEach(s => {
-      const bucket = getBucket(s.edge)
-      counts[bucket].btc++
-    })
-
-    weatherSignals.forEach(s => {
-      const bucket = getBucket(s.edge)
-      counts[bucket].weather++
-    })
-
-    return BUCKETS.map(bucket => ({
-      bucket,
-      BTC: counts[bucket].btc,
-      WX: counts[bucket].weather,
-    }))
-  }, [btcSignals, weatherSignals])
-
-  const total = btcSignals.length + weatherSignals.length
-  if (total === 0) {
-    return (
-      <div className="h-full flex items-center justify-center text-neutral-600 text-[10px]">
-        No signals for distribution
-      </div>
-    )
+export function EdgeDistribution({ signals }: { signals: WeatherSignal[] }) {
+  const counts = buckets.map(() => 0)
+  for (const signal of signals) {
+    if (!Number.isFinite(signal.edge) || !(signal.entry_price > 0)) continue
+    const value = signal.edge * 100
+    const index = [0, 2, 5, 10, 20, Infinity].findIndex(boundary => value < boundary)
+    counts[index] += 1
   }
-
+  const peak = Math.max(...counts)
+  if (peak === 0) return <p className="empty">No priced signals to compare.</p>
   return (
-    <div className="h-full">
-      <ResponsiveContainer width="100%" height="100%">
-        <BarChart data={data} margin={{ top: 8, right: 8, left: -10, bottom: 0 }}>
-          <CartesianGrid strokeDasharray="3 3" stroke="#1a1a1a" vertical={false} />
-          <XAxis
-            dataKey="bucket"
-            stroke="#525252"
-            fontSize={9}
-            tickLine={false}
-            axisLine={false}
-            fontFamily="JetBrains Mono"
-          />
-          <YAxis
-            stroke="#525252"
-            fontSize={9}
-            tickLine={false}
-            axisLine={false}
-            allowDecimals={false}
-            fontFamily="JetBrains Mono"
-          />
-          <Tooltip content={<CustomTooltip />} />
-          <Legend
-            iconSize={8}
-            wrapperStyle={{ fontSize: '9px', fontFamily: 'JetBrains Mono' }}
-          />
-          <Bar dataKey="BTC" stackId="a" fill="#d97706" radius={[0, 0, 0, 0]} />
-          <Bar dataKey="WX" stackId="a" fill="#06b6d4" radius={[2, 2, 0, 0]} />
-        </BarChart>
-      </ResponsiveContainer>
-    </div>
+    <ul className="space-y-2 p-3 text-[11px] tabular-nums">
+      {buckets.map((label, i) => (
+        <li key={label} className="grid grid-cols-[5rem_1fr_2rem] items-center gap-2">
+          <span>{label}</span>
+          <div className="h-2 bg-neutral-900">
+            <div className={i === 0 ? 'h-full bg-red-400' : 'h-full bg-cyan-500'}
+              style={{ width: 100 * counts[i] / peak + '%' }} />
+          </div>
+          <span className="text-right">{counts[i]}</span>
+        </li>
+      ))}
+    </ul>
   )
 }

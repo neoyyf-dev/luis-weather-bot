@@ -10,6 +10,7 @@ import {
 } from 'recharts'
 import { motion } from 'framer-motion'
 import type { EquityPoint } from '../types'
+import { formatCurrency, utcTime } from '../utils'
 
 interface Props {
   data: EquityPoint[]
@@ -25,7 +26,7 @@ const CustomTooltip = ({ active, payload, label }: any) => {
     <div className="bg-[#0a0a0a] border border-neutral-800 px-2 py-1.5">
       <p className="text-[10px] text-neutral-500 mb-0.5">{label}</p>
       <p className={`text-sm font-semibold tabular-nums ${isPositive ? 'text-green-500' : 'text-red-500'}`}>
-        {isPositive ? '+' : ''}${value.toFixed(2)}
+        {formatCurrency(value, true)}
       </p>
     </div>
   )
@@ -34,9 +35,8 @@ const CustomTooltip = ({ active, payload, label }: any) => {
 export function EquityChart({ data, initialBankroll }: Props) {
   if (data.length === 0) {
     return (
-      <div className="h-full flex flex-col items-center justify-center text-neutral-600">
-        <p className="text-xs">No trade history</p>
-        <p className="text-[10px] mt-0.5">Chart appears after settled trades</p>
+      <div className="h-full flex flex-col items-center justify-center text-neutral-400">
+        <p className="text-xs">No settled trades yet.</p>
       </div>
     )
   }
@@ -45,7 +45,7 @@ export function EquityChart({ data, initialBankroll }: Props) {
     { timestamp: 'Start', pnl: 0, bankroll: initialBankroll },
     ...data.map(d => ({
       ...d,
-      timestamp: new Date(d.timestamp).toLocaleDateString('en-US', { month: 'short', day: 'numeric' })
+      timestamp: utcTime(d.timestamp) + ' UTC'
     }))
   ]
 
@@ -53,7 +53,7 @@ export function EquityChart({ data, initialBankroll }: Props) {
   const isPositive = currentPnl >= 0
   const minPnl = Math.min(0, ...data.map(d => d.pnl))
   const maxPnl = Math.max(0, ...data.map(d => d.pnl))
-  const padding = Math.max(Math.abs(minPnl), Math.abs(maxPnl)) * 0.2
+  const padding = Math.max(1, Math.abs(minPnl), Math.abs(maxPnl)) * 0.2
 
   const gradientId = `equityGradient-${isPositive ? 'green' : 'red'}`
 
@@ -85,7 +85,8 @@ export function EquityChart({ data, initialBankroll }: Props) {
 
           <XAxis
             dataKey="timestamp"
-            stroke="#525252"
+            tickFormatter={label => label.slice(0, 5)}
+            stroke="#a3a3a3"
             fontSize={9}
             tickLine={false}
             axisLine={false}
@@ -94,11 +95,11 @@ export function EquityChart({ data, initialBankroll }: Props) {
           />
 
           <YAxis
-            stroke="#525252"
+            stroke="#a3a3a3"
             fontSize={9}
             tickLine={false}
             axisLine={false}
-            tickFormatter={(value) => `$${value}`}
+            tickFormatter={(value) => value < 0 ? '-$' + Math.abs(value) : '$' + value}
             domain={[minPnl - padding, maxPnl + padding]}
             dx={-5}
             fontFamily="JetBrains Mono"
@@ -109,7 +110,7 @@ export function EquityChart({ data, initialBankroll }: Props) {
           <ReferenceLine y={0} stroke="#262626" strokeDasharray="3 3" />
 
           <Area
-            type="monotone"
+            type="stepAfter"
             dataKey="pnl"
             stroke={isPositive ? '#22c55e' : '#ef4444'}
             strokeWidth={1.5}

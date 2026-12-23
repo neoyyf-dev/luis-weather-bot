@@ -1,244 +1,150 @@
-"""Signal generator for weather temperature markets using ensemble forecasts."""
-import logging
+"""One weather-only decision per city/day. Shared by replay and paper trading."""
+
 from dataclasses import dataclass, field
-from datetime import datetime
-from typing import List, Optional
+from datetime import datetime, timedelta, timezone
+from decimal import ROUND_UP, Decimal
+from math import isfinite
 
 from backend.config import settings
-from backend.core.signals import calculate_edge, calculate_kelly_size
-from backend.data.weather import fetch_ensemble_forecast, EnsembleForecast, CITY_CONFIG
-from backend.data.weather_markets import WeatherMarket, fetch_polymarket_weather_markets
-from backend.models.database import SessionLocal, Signal
-
-logger = logging.getLogger("trading_bot")
+from backend.data import weather
+from backend.data.kalshi_markets import fetch_kalshi_weather_markets
+from backend.data.weather_markets import WeatherMarket
 
 
 @dataclass
 class WeatherTradingSignal:
-    """A trading signal for a weather temperature market."""
     market: WeatherMarket
-
-    # Core signal data
-    model_probability: float = 0.5   # Ensemble probability of YES outcome
-    market_probability: float = 0.5  # Market's implied YES probability
-    edge: float = 0.0
-    direction: str = "yes"           # "yes" or "no"
-
-    # Confidence and sizing
-    confidence: float = 0.5
+    direction: str
+    model_probability: float  # YES, including when buying NO
+    market_probability: float  # YES ask
+    edge: float  # expected net dollars per contract
+    entry_price: float
+    contracts: int
+    fee: float
+    suggested_size: float  # total all-in dollars
+    ensemble_mean: float
+    ensemble_std: float
+    reasoning: str
+    confidence: float
+    timestamp: datetime
+    actionable: bool
     kelly_fraction: float = 0.0
-    suggested_size: float = 0.0
-
-    # Metadata
-    sources: List[str] = field(default_factory=list)
-    reasoning: str = ""
-    timestamp: datetime = field(default_factory=datetime.utcnow)
-
-    # Forecast context
-    ensemble_mean: float = 0.0
-    ensemble_std: float = 0.0
-    ensemble_members: int = 0
+    sources: list = field(default_factory=lambda: [*weather.MODELS, "IEM_ASOS"])
+    ensemble_members: int = len(weather.MODELS)
 
     @property
-    def passes_threshold(self) -> bool:
-        """Check if signal passes minimum edge threshold."""
-        return abs(self.edge) >= settings.WEATHER_MIN_EDGE_THRESHOLD
+    def passes_threshold(self):
+        return self.actionable
 
 
-async def generate_weather_signal(market: WeatherMarket) -> Optional[WeatherTradingSignal]:
-    """
-    Generate a trading signal for a weather temperature market.
-
-    Uses ensemble forecast to estimate probability:
-    - Count fraction of ensemble members above/below the threshold
-    - Compare to market price to find edge
-    - Size using Kelly criterion
-    """
-    forecast = await fetch_ensemble_forecast(market.city_key, market.target_date)
-    if not forecast or not forecast.member_highs:
+def purchase(ask, rate, contracts, slip):
+    """Non-direct Kalshi account. One full taker fill, conservative cent rounding."""
+    if not (0 < ask < 1 and slip >= 0 and contracts > 0 and rate >= 0):
+        raise ValueError("Invalid fill")
+    p = Decimal(str(ask)) + Decimal(slip) / 100
+    if p >= 1:
         return None
-
-    # Calculate model probability based on market's question
-    if market.metric == "high":
-        if market.direction == "above":
-            model_yes_prob = forecast.probability_high_above(market.threshold_f)
-        else:
-            model_yes_prob = forecast.probability_high_below(market.threshold_f)
-    else:  # "low"
-        if market.direction == "above":
-            model_yes_prob = forecast.probability_low_above(market.threshold_f)
-        else:
-            model_yes_prob = forecast.probability_low_below(market.threshold_f)
-
-    # Clip extreme probabilities (ensemble can be unanimous but don't bet 100%)
-    model_yes_prob = max(0.05, min(0.95, model_yes_prob))
-
-    market_yes_prob = market.yes_price
-
-    # Use existing edge calculation (treats yes=up, no=down)
-    edge, direction_raw = calculate_edge(model_yes_prob, market_yes_prob)
-    direction = "yes" if direction_raw == "up" else "no"
-
-    # Entry price filter
-    entry_price = market.yes_price if direction == "yes" else market.no_price
-    if entry_price > settings.WEATHER_MAX_ENTRY_PRICE:
-        edge = 0.0  # Zero out but still return for UI visibility
-
-    # Confidence = ensemble agreement (how one-sided the members are)
-    if market.metric == "high":
-        members = forecast.member_highs
-    else:
-        members = forecast.member_lows
-
-    above_count = sum(1 for m in members if m > market.threshold_f)
-    agreement_frac = max(above_count, len(members) - above_count) / len(members)
-    confidence = min(0.9, agreement_frac)
-
-    # Kelly sizing
-    bankroll = settings.INITIAL_BANKROLL
-    suggested_size = calculate_kelly_size(
-        edge=abs(edge),
-        probability=model_yes_prob,
-        market_price=market_yes_prob,
-        direction=direction_raw,  # calculate_kelly_size expects "up"/"down"
-        bankroll=bankroll,
+    fee = (contracts * Decimal(str(rate)) * p * (1 - p)).quantize(
+        Decimal("0.01"), rounding=ROUND_UP
     )
-    suggested_size = min(suggested_size, settings.WEATHER_MAX_TRADE_SIZE)
+    return float(p), float(fee), float(contracts * p + fee)
 
-    # Ensemble stats for display
-    mean_val = forecast.mean_high if market.metric == "high" else forecast.mean_low
-    std_val = forecast.std_high if market.metric == "high" else forecast.std_low
 
-    # Build reasoning
-    filter_status = "ACTIONABLE" if abs(edge) >= settings.WEATHER_MIN_EDGE_THRESHOLD else "FILTERED"
-    filter_notes = []
-    if entry_price > settings.WEATHER_MAX_ENTRY_PRICE:
-        filter_notes.append(f"entry {entry_price:.0%} > {settings.WEATHER_MAX_ENTRY_PRICE:.0%}")
-    filter_note = f" [{', '.join(filter_notes)}]" if filter_notes else ""
-
-    reasoning = (
-        f"[{filter_status}]{filter_note} "
-        f"{market.city_name} {market.metric} {market.direction} {market.threshold_f:.0f}F on {market.target_date} | "
-        f"Ensemble: {mean_val:.1f}F +/- {std_val:.1f}F ({forecast.num_members} members) | "
-        f"Model YES: {model_yes_prob:.0%} vs Market: {market_yes_prob:.0%} | "
-        f"Edge: {edge:+.1%} -> {direction.upper()} @ {entry_price:.0%} | "
-        f"Agreement: {agreement_frac:.0%}"
+def evaluate(market, forecast, side, slip, config=settings):
+    if (
+        market.platform != "kalshi"
+        or market.closed
+        or market.metric != "high"
+        or market.station != forecast.station
+        or market.target_date != forecast.target_date
+        or market.city_key != forecast.city_key
+        or side not in ("yes", "no")
+        or (market.low_f is None and market.high_f is None)
+        or not (
+            0 < market.yes_price < 1
+            and 0 < market.no_price < 1
+            and market.yes_price + market.no_price > 1
+        )
+        or market.fee_rate != 0.07
+    ):
+        return None
+    yes = side == "yes"
+    ask = market.yes_price if yes else market.no_price
+    depth = market.yes_size if yes else market.no_size
+    qty = config.WEATHER_CONTRACTS
+    if not isfinite(depth) or not market.min_size <= qty <= depth:
+        return None
+    fill = purchase(ask, market.fee_rate, qty, slip)
+    if not fill:
+        return None
+    price, fee, cost = fill
+    p = forecast.probability(market.low_f, market.high_f)
+    prob = p if yes else 1 - p
+    edge = prob - cost / qty
+    qualified = (
+        edge >= config.WEATHER_MIN_EDGE_THRESHOLD
+        and price <= config.WEATHER_MAX_ENTRY_PRICE
+        and cost <= config.WEATHER_MAX_TRADE_SIZE
     )
-
     return WeatherTradingSignal(
-        market=market,
-        model_probability=model_yes_prob,
-        market_probability=market_yes_prob,
-        edge=edge,
-        direction=direction,
-        confidence=confidence,
-        kelly_fraction=suggested_size / bankroll if bankroll > 0 else 0,
-        suggested_size=suggested_size,
-        sources=[f"open_meteo_ensemble_{forecast.num_members}m"],
-        reasoning=reasoning,
-        ensemble_mean=mean_val,
-        ensemble_std=std_val,
-        ensemble_members=forecast.num_members,
+        market,
+        side,
+        p,
+        market.yes_price,
+        edge,
+        price,
+        qty,
+        fee,
+        cost,
+        forecast.mean_high,
+        forecast.std_high,
+        f"{market.station} | P({side.upper()}) {prob:.1%} | all-in {cost / qty:.3f} | net edge {edge:+.1%}",
+        prob,
+        datetime.now(timezone.utc).replace(tzinfo=None),
+        qualified,
     )
 
 
-async def scan_for_weather_signals() -> List[WeatherTradingSignal]:
-    """
-    Scan weather markets and generate ensemble-based signals.
-    """
+def candidates(markets, forecast, slip, config=settings):
+    options = [evaluate(m, forecast, side, slip, config) for m in markets for side in ("yes", "no")]
+    return sorted(
+        (s for s in options if s), key=lambda s: (-s.edge, s.market.market_id, s.direction)
+    )
+
+
+def cities():
+    return list(
+        dict.fromkeys(
+            c.strip()
+            for c in settings.WEATHER_CITIES.split(",")
+            if c.strip() in weather.CITY_CONFIG
+        )
+    )
+
+
+async def scan_for_weather_signals():
+    if not settings.WEATHER_ENABLED or not settings.KALSHI_ENABLED:
+        return []
+    now = datetime.now(timezone.utc)
+    await weather.refresh(cities(), now)
+    forecasts = {
+        fc.city_key: fc
+        for fc in weather.latest_forecasts()
+        if fc.city_key in cities()
+        and timedelta() <= now - weather.noon(fc.city_key, fc.target_date) < timedelta(minutes=5)
+    }
+    if not forecasts:
+        return []
+    markets = await fetch_kalshi_weather_markets(list(forecasts))
+    captured = datetime.now(timezone.utc)
     signals = []
-
-    city_keys = [c.strip() for c in settings.WEATHER_CITIES.split(",") if c.strip()]
-
-    logger.info("=" * 50)
-    logger.info("WEATHER SCAN: Fetching temperature markets...")
-
-    markets = []
-
-    # Polymarket
-    try:
-        poly_markets = await fetch_polymarket_weather_markets(city_keys)
-        markets.extend(poly_markets)
-        logger.info(f"Polymarket: {len(poly_markets)} weather markets")
-    except Exception as e:
-        logger.error(f"Failed to fetch Polymarket weather markets: {e}")
-
-    # Kalshi
-    if settings.KALSHI_ENABLED:
-        try:
-            from backend.data.kalshi_client import kalshi_credentials_present
-            from backend.data.kalshi_markets import fetch_kalshi_weather_markets
-            if kalshi_credentials_present():
-                kalshi_markets = await fetch_kalshi_weather_markets(city_keys)
-                markets.extend(kalshi_markets)
-                logger.info(f"Kalshi: {len(kalshi_markets)} weather markets")
-        except Exception as e:
-            logger.error(f"Failed to fetch Kalshi weather markets: {e}")
-
-    logger.info(f"Found {len(markets)} total weather temperature markets")
-
-    for market in markets:
-        try:
-            signal = await generate_weather_signal(market)
-            if signal:
-                signals.append(signal)
-        except Exception as e:
-            logger.debug(f"Weather signal generation failed for {market.title}: {e}")
-
-    # Sort by absolute edge
-    signals.sort(key=lambda s: abs(s.edge), reverse=True)
-
-    actionable = [s for s in signals if s.passes_threshold]
-    logger.info(f"WEATHER SCAN COMPLETE: {len(signals)} signals, {len(actionable)} actionable")
-
-    for signal in actionable[:5]:
-        logger.info(f"  {signal.market.city_name}: {signal.market.metric} {signal.market.direction} "
-                     f"{signal.market.threshold_f:.0f}F | Edge: {signal.edge:+.1%}")
-
-    # Persist signals to DB
-    _persist_weather_signals(signals)
-
+    for city, fc in forecasts.items():
+        if captured >= weather.noon(city, fc.target_date) + timedelta(minutes=5):
+            continue
+        choices = candidates(
+            [m for m in markets if m.city_key == city], fc, settings.WEATHER_SLIPPAGE_CENTS
+        )
+        # Never open multiple buckets in a single city/day.
+        if choices:
+            signals.append(next((s for s in choices if s.passes_threshold), choices[0]))
     return signals
-
-
-def _persist_weather_signals(signals: list):
-    """Save weather signals to DB for calibration tracking."""
-    to_save = [s for s in signals if abs(s.edge) > 0]
-    if not to_save:
-        return
-
-    db = SessionLocal()
-    try:
-        for signal in to_save:
-            # Dedup: skip if already logged for this market
-            existing = db.query(Signal).filter(
-                Signal.market_ticker == signal.market.market_id,
-                Signal.timestamp >= signal.timestamp.replace(second=0, microsecond=0),
-            ).first()
-            if existing:
-                continue
-
-            db_signal = Signal(
-                market_ticker=signal.market.market_id,
-                platform=signal.market.platform,
-                market_type="weather",
-                timestamp=signal.timestamp,
-                direction=signal.direction,
-                model_probability=signal.model_probability,
-                market_price=signal.market_probability,
-                edge=signal.edge,
-                confidence=signal.confidence,
-                kelly_fraction=signal.kelly_fraction,
-                suggested_size=signal.suggested_size,
-                sources=signal.sources,
-                reasoning=signal.reasoning,
-                executed=False,
-            )
-            db.add(db_signal)
-
-        db.commit()
-    except Exception as e:
-        logger.warning(f"Failed to persist weather signals: {e}")
-        db.rollback()
-    finally:
-        db.close()

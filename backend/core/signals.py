@@ -130,6 +130,8 @@ async def generate_btc_signal(market: BtcMarket) -> Optional[TradingSignal]:
     - Convergence filter: requires 3/4 indicators to agree.
     - Entry price filter: only enter when price ≤ MAX_ENTRY_PRICE.
     """
+    if not settings.BTC_ENABLED:
+        return None
     try:
         micro = await compute_btc_microstructure()
     except Exception as e:
@@ -291,6 +293,8 @@ async def scan_for_signals() -> List[TradingSignal]:
     """
     Scan BTC 5-min markets and generate signals.
     """
+    if not settings.BTC_ENABLED:
+        return []
     signals = []
 
     logger.info("=" * 50)
@@ -398,3 +402,4 @@ if __name__ == "__main__":
             print(f"  Size: ${signal.suggested_size:.2f}")
 
     asyncio.run(test())
+

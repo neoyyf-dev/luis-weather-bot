@@ -173,6 +173,9 @@ async def fetch_active_btc_markets() -> List[BtcMarket]:
     Strategy: compute expected slugs from current time and fetch them,
     plus do a series search as fallback.
     """
+    from backend.config import settings
+    if not settings.BTC_ENABLED:
+        return []
     markets: List[BtcMarket] = []
     seen_slugs = set()
 

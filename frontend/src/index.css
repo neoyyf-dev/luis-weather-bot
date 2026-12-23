@@ -284,8 +284,9 @@ th {
 }
 
 /* Input styles */
-input:focus, button:focus {
-  outline: none;
+button:focus-visible, input:focus-visible, select:focus-visible {
+  outline: 2px solid #67e8f9;
+  outline-offset: 2px;
 }
 
 input {
@@ -427,4 +428,55 @@ select option {
   height: 100%;
   background: #22c55e;
   transition: width 1s linear;
+}
+
+.btn:disabled {
+  opacity: 0.55;
+  cursor: wait;
+}
+
+.empty {
+  color: #a3a3a3;
+  text-align: center;
+  font-size: 0.8rem;
+  padding: 3rem 1rem;
+}
+
+.table-scroll {
+  max-height: clamp(265px, 40vh, 540px);
+  overflow: auto;
+}
+
+.ledger {
+  width: 100%;
+  font-variant-numeric: tabular-nums;
+  font-size: 12px;
+  text-align: right;
+  white-space: nowrap;
+}
+
+.ledger th,
+.ledger td {
+  padding: 9px 8px;
+  border-bottom: 1px solid #262626;
+}
+
+.ledger th {
+  position: sticky;
+  top: 0;
+  color: #a3a3a3;
+  background: #111;
+  text-transform: none;
+  letter-spacing: normal;
+  z-index: 1;
+}
+
+.ledger th:first-child,
+.ledger td:first-child {
+  text-align: left;
+  padding-left: 12px;
+}
+
+.ledger tr:hover {
+  background: #111;
 }
